@@ -38,7 +38,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker compose up --build --detach
       - name: Wait for the published HTTP port
-        run: curl -fsS --retry 20 --retry-delay 2 --retry-connrefused http://127.0.0.1:8000/openapi.json -o /dev/null
+        # Docker may reset a connection while Uvicorn is still starting.
+        run: >-
+          curl -fsS --retry 20 --retry-delay 2 --retry-all-errors --max-time 3
+          --retry-max-time 45 http://127.0.0.1:8000/openapi.json -o /dev/null
       - name: Check both pages and the worker's database writes
         run: docker compose exec -T api python - < tests/compose_smoke.py
       - if: failure()
