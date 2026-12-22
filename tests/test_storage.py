@@ -1,5 +1,6 @@
 import pytest
 from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -27,10 +28,26 @@ def test_task_persists_exact_message(db):
     assert db.scalars(select(AccessLog.text)).all() == ["GET /reviews/trends"]
 
 
-def test_broker_failure_is_reported_without_inline_write(client, db, monkeypatch):
+@pytest.mark.parametrize("path", ["/reviews/trends", "/reviews/?category_id=1"])
+@pytest.mark.parametrize("error", [OperationalError, RedisError])
+def test_broker_failure_is_reported_without_inline_write(client, db, monkeypatch, path, error):
     def unavailable(message):
-        raise OperationalError("queue failed")
+        raise error("queue failed")
 
     monkeypatch.setattr(log_access, "delay", unavailable)
-    assert client.get("/reviews/trends").status_code == 503
+    response = client.get(path)
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Access log queue unavailable"
     assert db.scalar(select(AccessLog)) is None
+
+
+def test_worker_can_commit_during_an_open_read(db):
+    connection = db.connection()
+    assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+    connection.exec_driver_sql("BEGIN")
+    assert db.scalar(select(AccessLog)) is None
+    log_access.run("GET /reviews/trends")
+    # The existing transaction still sees its old snapshot.
+    assert db.scalar(select(AccessLog)) is None
+    db.rollback()
+    assert db.scalar(select(AccessLog.text)) == "GET /reviews/trends"

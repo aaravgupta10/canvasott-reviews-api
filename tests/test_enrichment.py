@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import httpx
 import pytest
@@ -17,10 +19,13 @@ def seed(db, count=1):
 
 
 def completion(labels):
-    message = {"content": json.dumps({"labels": labels})}
+    return provider_response(json.dumps({"labels": labels}))
+
+
+def provider_response(content):
     return httpx.Response(
         200,
-        json={"choices": [{"message": message}]},
+        json={"choices": [{"message": {"content": content}}]},
         request=httpx.Request("POST", "https://example.test"),
     )
 
@@ -58,20 +63,80 @@ def test_classify_only_missing_visible_versions_once(db, client, monkeypatch):
     assert db.get(ReviewHistory, 1).tone is None
 
 
-@pytest.mark.parametrize("failure", ["missing-key", "timeout", "duplicate"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing-key",
+        "blank-key",
+        "timeout",
+        "duplicate",
+        "malformed-json",
+        "null-content",
+        "invalid-labels",
+        "invalid-index",
+        "oversized-tone",
+        "invalid-sentiment",
+        "blank-tone",
+    ],
+)
 def test_model_failure_leaves_database_unchanged(db, client, monkeypatch, failure):
     seed(db, 2)
 
     def respond(*args, **kwargs):
         if failure == "timeout":
             raise httpx.ReadTimeout("private provider details")
-        assert failure == "duplicate"
-        return completion([{"index": 0, "tone": "happy", "sentiment": "positive"}] * 2)
+        if failure == "malformed-json":
+            return provider_response('{"labels": private')
+        if failure == "null-content":
+            return provider_response(None)
+        label = {"index": 0, "tone": "happy", "sentiment": "positive"}
+        invalid_labels = {
+            "duplicate": [label, label],
+            "invalid-labels": {"0": label},
+            "invalid-index": [label, {**label, "index": "1"}],
+            "oversized-tone": [label, {**label, "index": 1, "tone": "x" * 256}],
+            "invalid-sentiment": [label, {**label, "index": 1, "sentiment": "happy"}],
+            "blank-tone": [label, {**label, "index": 1, "tone": "  "}],
+        }
+        assert failure in invalid_labels, "The provider should not be called without an API key"
+        return completion(invalid_labels[failure])
 
-    if failure != "missing-key":
-        monkeypatch.setattr(settings, "openai_api_key", "test-only")
+    api_keys = {"missing-key": "", "blank-key": " \t "}
+    monkeypatch.setattr(settings, "openai_api_key", api_keys.get(failure, "test-only"))
     monkeypatch.setattr(httpx, "post", respond)
     result = client.get("/reviews/?category_id=1")
     assert result.status_code == 503
     assert "private" not in result.text
-    assert db.scalars(select(ReviewHistory.tone)).all() == [None, None]
+    assert db.execute(select(ReviewHistory.tone, ReviewHistory.sentiment)).all() == [
+        (None, None),
+        (None, None),
+    ]
+
+
+def test_concurrent_classification_returns_stored_labels(db, client, monkeypatch):
+    seed(db)
+    barrier = Barrier(2, timeout=10)
+    proposed_labels = [("happy", "positive"), ("annoyed", "negative")]
+    responses = iter(proposed_labels)
+
+    def respond(*args, **kwargs):
+        tone, sentiment = next(responses)
+        barrier.wait()
+        return completion([{"index": 0, "tone": tone, "sentiment": sentiment}])
+
+    def request_labels():
+        response = client.get("/reviews/?category_id=1")
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        return item["tone"], item["sentiment"]
+
+    monkeypatch.setattr(settings, "openai_api_key", "test-only")
+    monkeypatch.setattr(httpx, "post", respond)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(request_labels)
+        second = executor.submit(request_labels)
+        stored = first.result()
+        assert second.result() == stored
+
+    assert stored in proposed_labels
+    assert db.execute(select(ReviewHistory.tone, ReviewHistory.sentiment)).one() == stored

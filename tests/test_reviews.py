@@ -1,3 +1,4 @@
+import base64
 from datetime import datetime, timedelta
 
 import pytest
@@ -112,17 +113,55 @@ def test_empty_reviews_and_trends(client, db):
     assert reviews.json() == {"items": [], "next_cursor": None}
 
 
-@pytest.mark.parametrize("params", [{}, {"category_id": 0}, {"category_id": -1}])
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"category_id": 0},
+        {"category_id": -1},
+        {"category_id": 2**63},
+        {"category_id": "xyz"},
+    ],
+)
 def test_invalid_category_id(client, params):
     assert client.get("/reviews/", params=params).status_code == 422
 
 
-def test_malformed_cursor(client, db):
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "!invalid!",
+        "",
+        "a" * 129,
+        "é",
+        *[
+            base64.urlsafe_b64encode(raw.encode()).decode()
+            for raw in ("1:01", "1:999", f"1:{2**63}", f"1:{-(2**63) - 1}")
+        ],
+    ],
+)
+def test_invalid_cursor_is_rejected_before_logging(client, db, cursor, logs):
     add_categories(db, 1)
+    add_review(db, 1, 1)
+    db.commit()
 
-    response = client.get("/reviews/", params={"category_id": 1, "cursor": "!invalid!"})
+    response = client.get("/reviews/", params={"category_id": 1, "cursor": cursor})
 
     assert response.status_code == 400
+    assert logs == []
+
+
+def test_cursor_survives_a_review_moving_to_another_category(client, db):
+    add_categories(db, 2)
+    for i in range(1, 18):
+        add_review(db, i, 1)
+    db.commit()
+    page = client.get("/reviews/?category_id=1").json()
+    anchor = page["items"][-1]
+    add_review(db, 18, 2, review_id=anchor["review_id"])
+    db.commit()
+    result = client.get("/reviews/", params={"category_id": 1, "cursor": page["next_cursor"]})
+    assert [row["id"] for row in result.json()["items"]] == [2, 1]
 
 
 def test_server_timestamp_and_explicit_timestamp_tie(client, db):
@@ -146,3 +185,17 @@ def test_cursor_accepts_imported_signed_version_ids(client, db):
     first = client.get("/reviews/?category_id=1").json()
     second = client.get("/reviews/", params={"category_id": 1, "cursor": first["next_cursor"]})
     assert [row["id"] for row in second.json()["items"]] == [-15]
+
+
+def test_cursor_preserves_sqlite_timestamps_without_fractional_seconds(client, db):
+    add_categories(db, 1)
+    db.connection().exec_driver_sql(
+        "INSERT INTO review_history (id, review_id, category_id, stars, created_at, tone) "
+        "VALUES (?, ?, 1, 7, '2025-01-02 12:00:00', 'neutral')",
+        [(i, str(i)) for i in range(1, 18)],
+    )
+    db.commit()
+    first = client.get("/reviews/?category_id=1").json()
+    second = client.get("/reviews/", params={"category_id": 1, "cursor": first["next_cursor"]})
+    assert [row["id"] for row in second.json()["items"]] == [2, 1]
+    assert second.json()["next_cursor"] is None

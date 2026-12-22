@@ -46,7 +46,8 @@ docker compose exec api python -c "from app.db import SessionLocal; from app.mod
 | `GET /reviews/?category_id=1&cursor=...` | The next 15 or fewer items. Pass the opaque cursor back unchanged. A null cursor marks the end. |
 
 - **Version selection.** A row qualifies only when no row with the same `review_id` has a greater `(created_at, id)` pair. The query checks all categories so a moved review disappears from its former category. The history ID breaks creation-time ties. The version index supports that lookup.
-- **Pagination.** Each page reads one extra row to check for more results. The cursor identifies the category and the last returned history row. Its creation time and ID provide the exclusive upper bound for the next page. History is append-only apart from labels. Pages reflect edits made between requests. They do not freeze a snapshot.
+- **Pagination.** Each page reads one extra row to check for more results. The cursor identifies the category and the last returned history row. Its creation time and ID provide the exclusive upper bound for the next page. A composite index on `(category_id, created_at, id)` lets SQLite read the page in order. History is append-only apart from labels. Pages reflect edits made between requests.
+- **Storage.** SQLite uses write-ahead logging so the API can read while Celery saves an access log. Keep the database on a local filesystem shared by both processes. For direct SQL imports, write `created_at` in UTC as `YYYY-MM-DD HH:MM:SS.ffffff` to keep timestamp ordering consistent.
 - **Logging.** The API publishes `GET /reviews/trends` or `GET /reviews/?category_id=1` with the actual category ID and no cursor. It waits for queue publication only. The Celery task writes in its own transaction and retries transient database errors. Task results are ignored because no caller consumes them.
 - **Errors.** An unknown positive category yields an empty page. Missing or invalid category IDs return 422. Malformed or mismatched cursors return 400. A broker failure or unavailable classification returns 503. The API never writes access logs inline.
 
@@ -88,3 +89,5 @@ uv run alembic check
 Run the Alembic check after migrating. Pytest creates temporary databases using the actual migration. It intercepts the model request and queue publication, so it requires no API key or live services.
 
 For a separate integration check, set `TEST_REDIS_URL` to a disposable Redis instance and run `uv run python -m tests.worker_smoke`. The check calls both endpoints before starting a worker, verifies the log is still empty, then starts Celery and verifies both exact strings in SQLite. The GitHub Actions workflow runs this check with Redis 7.
+
+A separate CI job builds the Docker image and starts the full Compose demo on an empty volume. It checks the HTTP responses, follows the cursor across all 17 Drama reviews and verifies that the worker writes the three expected log entries.

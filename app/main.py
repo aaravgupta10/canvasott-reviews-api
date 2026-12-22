@@ -57,7 +57,7 @@ def trends(db: Database):
 def reviews(
     db: Database,
     category_id: Annotated[int, Query(gt=0, lt=2**63)],
-    cursor: Annotated[str | None, Query(max_length=128)] = None,
+    cursor: str | None = None,
 ):
     try:
         rows, next_cursor = review_page(db, category_id, cursor)

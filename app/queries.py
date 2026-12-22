@@ -50,6 +50,9 @@ def encode_cursor(row: ReviewHistory) -> str:
 
 
 def decode_cursor(cursor: str, category_id: int) -> int:
+    # Reject oversized inputs before decoding, with the same 400 as other bad cursors.
+    if len(cursor) > 128:
+        raise InvalidCursor
     try:
         raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
         _, version = raw.split(b":")
@@ -67,6 +70,8 @@ def review_page(db: Session, category_id: int, cursor: str | None):
     if cursor is not None:
         # The history version is an immutable anchor, even if the review is edited.
         version_id = decode_cursor(cursor, category_id)
+        # Compare the stored values directly. A Python datetime round trip can
+        # add fractional digits to SQLite timestamps written by other clients.
         anchor = aliased(ReviewHistory)
         boundary = select(anchor.created_at, anchor.id).where(
             anchor.id == version_id, anchor.category_id == category_id
