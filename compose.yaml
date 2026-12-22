@@ -1,0 +1,42 @@
+x-service: &service
+  build: .
+  volumes:
+    - database:/data
+  environment: &config
+    DATABASE_URL: sqlite:////data/reviews.db
+    REDIS_URL: redis://redis:6379/0
+
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  init:
+    <<: *service
+    command: ["sh", "-c", "alembic upgrade head && python -m app.seed"]
+
+  api:
+    <<: *service
+    environment:
+      <<: *config
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    depends_on: &dependencies
+      redis:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    <<: *service
+    depends_on: *dependencies
+    command: ["celery", "-A", "app.tasks:celery_app", "worker", "--pool=solo", "--loglevel=INFO"]
+
+volumes:
+  database:
